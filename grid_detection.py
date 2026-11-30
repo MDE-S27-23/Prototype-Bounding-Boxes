@@ -8,6 +8,7 @@ import numpy as np
 
 import config
 from models import GridInfo
+from wall_mesh import scale_mesh
 
 
 def _smooth_1d(values: np.ndarray, kernel_size: int) -> np.ndarray:
@@ -185,56 +186,49 @@ def _trim_weak_outer_lines(lines: np.ndarray, scores: np.ndarray):
 
 
 def _trim_outside_columns(image, x_lines, y_lines):
-    """Reject outside frame/table columns using the densest connected run of plants.
+    """Trim non-tray columns using tray texture and cross-grid structure.
 
-    When the outside of a photograph has a solid high-contrast border, the
-    profile algorithm can extrapolate plausible lines across the border.
-    Growing leaves within the tray provide an independent, safer trim cue.
+    Unlike the older green-density method, unplanted outer columns are kept.
+    A real cell contains dark textured soil and periodic horizontal dividers;
+    the wooden frame or surrounding background typically lacks that pattern.
     """
-    if len(x_lines) < 7:
+    if len(x_lines)<7 or len(y_lines)<4:
         return x_lines
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    b, g, r = cv2.split(image.astype(np.float32))
-    exg = 2*g-r-b
-    green = ((hsv[:,:,0] >= config.GREEN_H_MIN) &
-             (hsv[:,:,0] <= config.GREEN_H_MAX) &
-             (hsv[:,:,1] >= config.GREEN_S_MIN) &
-             (hsv[:,:,2] >= config.GREEN_V_MIN) &
-             (exg >= config.EXCESS_GREEN_MIN) &
-             (exg / np.maximum(r+g+b, 1) >= config.NORMALIZED_EXCESS_GREEN_MIN) &
-             (g >= config.MIN_GREEN_TO_RED_RATIO*(r+1))).astype(np.uint8)
-    y0, y1 = max(0, int(y_lines[0])), min(image.shape[0], int(y_lines[-1]))
-    if y1 <= y0:
-        return x_lines
-    scores = []
-    for a, c in zip(x_lines[:-1], x_lines[1:]):
-        x0, x1 = max(0,int(a)),min(image.shape[1],int(c))
-        if x1 <= x0:
+    gray=cv2.cvtColor(image,cv2.COLOR_BGR2GRAY)
+    height,width=gray.shape
+    grad=np.abs(cv2.Sobel(gray,cv2.CV_32F,0,1,ksize=3))
+    scores=[]
+    for a,b in zip(x_lines[:-1],x_lines[1:]):
+        xa=max(0,round(a+.20*(b-a)))
+        xb=min(width,round(b-.20*(b-a)))
+        if xb<=xa:
             scores.append(0.)
-        else:
-            scores.append(float(np.mean(green[y0:y1,x0:x1])))
-    active = [v > 0.008 for v in scores]
-    # Fill a single unplanted interior column to preserve the tray lattice.
-    for i in range(1,len(active)-1):
-        if not active[i] and active[i-1] and active[i+1]:
-            active[i] = True
-    runs=[]
-    begin=None
-    for i, on in enumerate(active + [False]):
-        if on and begin is None:
-            begin=i
-        if not on and begin is not None:
-            runs.append((begin,i))
-            begin=None
-    if not runs:
+            continue
+        patches=[]
+        for u,v in zip(y_lines[:-1],y_lines[1:]):
+            ya=max(0,round(u+.20*(v-u)))
+            yb=min(height,round(v-.20*(v-u)))
+            if yb<=ya: continue
+            p=gray[ya:yb,xa:xb]
+            if p.size>20:
+                patches.append(float(np.median(p))<115 and float(np.std(p))>8)
+        soil=float(np.mean(patches)) if patches else 0.
+        # Horizontal lines should be edge-rich relative to cell interiors.
+        wall=[]
+        for y in y_lines[1:-1]:
+            y=int(y)
+            if 3<=y<height-3:
+                wall.append(float(np.mean(grad[y-3:y+4,xa:xb])))
+        baseline=float(np.mean(grad[max(0,int(y_lines[0])):min(height,int(y_lines[-1])),xa:xb]))
+        structure=float(np.median(wall))/max(1.,baseline) if wall else 0.
+        scores.append(soil if structure>=.72 else .35*soil)
+    active=[s>.43 for s in scores]
+    # Only trim from the ends: keep empty *interior* soil cells in the lattice.
+    first=next((i for i,on in enumerate(active) if on),None)
+    last=next((i for i in range(len(active)-1,-1,-1) if active[i]),None)
+    if first is None or last is None or last-first+1<5:
         return x_lines
-    begin,end = max(runs,key=lambda se: (se[1]-se[0],sum(scores[se[0]:se[1]])))
-    if end-begin < 5 or sum(scores[begin:end]) < .025:
-        return x_lines
-    # Deliberately DO NOT extend to neighboring blank columns: outside frame
-    # artifacts commonly masquerade as cell walls.
-    return x_lines[begin:end+1]
-
+    return x_lines[first:last+2]
 
 
 def _center_lines_in_margins(
@@ -328,6 +322,124 @@ def _center_lines_in_margins(
             adjusted[i] = int(lines[i])
     return np.asarray(adjusted, dtype=np.int32)
 
+def _edge_strip_support(image, x_lines, y_lines, axis, lo, hi, pitch):
+    """Estimate whether a strip beyond the current grid is still tray cells.
+
+    Unlike leaf-based edge trimming, this checks the regular perpendicular
+    plastic dividers plus dark, textured cell interiors, so empty cells are
+    allowed. It does not infer cells from padding or a bright wooden frame.
+    """
+    h, w = image.shape[:2]
+    if axis == 'y':
+        a, b = max(0, lo), min(h, hi)
+        other = np.asarray(x_lines, dtype=float)
+        if b - a < max(3, pitch * config.EDGE_MIN_VISIBLE_FRACTION):
+            return False
+        sample = image[a:b, :, :]
+        # Gradient transverse to vertical dividers.
+        gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+        deriv = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+        ref_start = max(0, min(h, int(y_lines[1] if len(y_lines)>2 else y_lines[0])))
+        ref_end = max(ref_start+1, min(h, int(y_lines[2] if len(y_lines)>2 else y_lines[-1])))
+        ref = cv2.cvtColor(image[ref_start:ref_end], cv2.COLOR_BGR2GRAY)
+        ref_grad = np.abs(cv2.Sobel(ref, cv2.CV_32F, 1, 0, ksize=3))
+    else:
+        a, b = max(0, lo), min(w, hi)
+        other = np.asarray(y_lines, dtype=float)
+        if b - a < max(3, pitch * config.EDGE_MIN_VISIBLE_FRACTION):
+            return False
+        sample = image[:, a:b, :]
+        gray = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+        deriv = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+        ref_start = max(0, min(w, int(x_lines[1] if len(x_lines)>2 else x_lines[0])))
+        ref_end = max(ref_start+1, min(w, int(x_lines[2] if len(x_lines)>2 else x_lines[-1])))
+        ref = cv2.cvtColor(image[:, ref_start:ref_end], cv2.COLOR_BGR2GRAY)
+        ref_grad = np.abs(cv2.Sobel(ref, cv2.CV_32F, 0, 1, ksize=3))
+    def edge_strength(d):
+        vals=[]
+        length=d.shape[1] if axis=='y' else d.shape[0]
+        for pos in other[1:-1]:
+            pos=round(float(pos))
+            if pos<2 or pos>=length-2: continue
+            if axis=='y':
+                vals.append(float(np.percentile(np.mean(d[:,pos-2:pos+3],axis=0),75)))
+            else:
+                vals.append(float(np.percentile(np.mean(d[pos-2:pos+3,:],axis=1),75)))
+        return float(np.median(vals)) if vals else 0.
+    observed = edge_strength(deriv)
+    reference = edge_strength(ref_grad)
+    if reference < 2 or observed < config.EDGE_DIVIDER_SUPPORT_RATIO*reference:
+        return False
+    # Most candidate cells should have the dark, textured interior of a tray.
+    val = cv2.cvtColor(sample, cv2.COLOR_BGR2GRAY)
+    dark=[]
+    for left,right in zip(other[:-1],other[1:]):
+        x0=round(left+.22*(right-left));x1=round(right-.22*(right-left))
+        if axis=='y': patch=val[:,max(0,x0):min(w,x1)]
+        else: patch=val[max(0,x0):min(h,x1),:]
+        if patch.size<10: continue
+        dark.append(np.percentile(patch, 50)<110 and np.std(patch)>8)
+    return bool(dark and np.mean(dark)>=config.EDGE_MIN_VALID_COLUMNS_FRACTION)
+
+
+def _recover_outer_cells(image, x_lines, y_lines):
+    """Extrapolate partial/full border cells only where the image supports them.
+
+    Negative/out-of-frame grid coordinates are valid: downstream measurement
+    clips ROIs to real pixels and labels incomplete cells for review.
+    """
+    x = np.asarray(x_lines,dtype=np.int32)
+    y = np.asarray(y_lines,dtype=np.int32)
+    h,w=image.shape[:2]
+    for axis in ('y','x'):
+        lines = y if axis=='y' else x
+        limit = h if axis=='y' else w
+        if len(lines)<3: continue
+        pitch=int(round(np.median(np.diff(lines))))
+        for side in ('start','end'):
+            for _ in range(config.MAX_EDGE_CELL_EXTENSION):
+                if side=='start':
+                    candidate=int(lines[0]-pitch)
+                    lo,hi=candidate,int(lines[0])
+                else:
+                    candidate=int(lines[-1]+pitch)
+                    lo,hi=int(lines[-1]),candidate
+                if hi<=0 or lo>=limit: break
+                if not _edge_strip_support(image,x,y,axis,lo,hi,pitch): break
+                if side=='start': lines=np.r_[candidate,lines]
+                else: lines=np.r_[lines,candidate]
+                if axis=='y': y=lines
+                else: x=lines
+        if axis=='y': y=lines
+        else: x=lines
+    return x,y
+
+def _tray_horizontal_span(gray):
+    """Identify the tray between bright, broad vertical support rails.
+
+    This narrows periodic-grid estimation to the tray, rather than allowing
+    textured tables, wooden holders, or the camera background to dominate.
+    If no unambiguous support rails are visible, use the whole photograph.
+    """
+    h,w=gray.shape
+    profile=np.median(gray[round(.15*h):round(.85*h)],axis=0).astype(np.float32)
+    smooth=_smooth_1d(profile,max(21,round(w*.025)))
+    # Broad bright bands, sufficiently separated to fit a whole tray.
+    bright=smooth>max(120.,float(np.median(smooth))+46.)
+    starts=np.flatnonzero(bright & ~np.r_[False,bright[:-1]])
+    ends=np.flatnonzero(bright & ~np.r_[bright[1:],False])
+    bands=[(int(a),int(b)) for a,b in zip(starts,ends) if b-a>=w*.028]
+    left=[(a,b) for a,b in bands if b<w*.48]
+    right=[(a,b) for a,b in bands if a>w*.54]
+    if not left or not right:
+        return 0,w
+    l=max(left,key=lambda pair:pair[1])[1]
+    r=min(right,key=lambda pair:pair[0])[0]
+    if r-l < .32*w: return 0,w
+    margin=round((r-l)/12*.18)
+    return max(0,l-margin),min(w,r+margin)
+
+
 def detect_grid(image: np.ndarray) -> GridInfo:
     """Detect rows/columns and physical scale from the repeating tray pattern."""
     if image is None or image.size == 0:
@@ -343,9 +455,14 @@ def detect_grid(image: np.ndarray) -> GridInfo:
     y0, y1 = int(0.05 * height), max(int(0.95 * height), int(0.05 * height) + 1)
     x0, x1 = int(0.05 * width), max(int(0.95 * width), int(0.05 * width) + 1)
 
-    # Vertical grid walls create strong X gradients; horizontal walls create Y gradients.
-    vertical_profile = np.mean(grad_x[y0:y1, :], axis=0)
-    horizontal_profile = np.mean(grad_y[:, x0:x1], axis=1)
+    # Exclude supporting wood/foam/background when a rectangular tray can be
+    # bracketed by wide bright side rails. Use the SAME horizontal ROI for
+    # both pitch axes, avoiding spurious harmonics from the background.
+    roi_x0,roi_x1=_tray_horizontal_span(gray)
+    if roi_x1-roi_x0 < 5*config.AUTO_MIN_PITCH_FRACTION*width:
+        roi_x0,roi_x1=0,width
+    vertical_profile=np.mean(grad_x[y0:y1,roi_x0:roi_x1],axis=0)
+    horizontal_profile=np.mean(grad_y[:,roi_x0:roi_x1],axis=1)
 
     pitch_x = _estimate_pitch_from_autocorrelation(vertical_profile)
     pitch_y = _estimate_pitch_from_autocorrelation(horizontal_profile)
@@ -371,6 +488,7 @@ def detect_grid(image: np.ndarray) -> GridInfo:
     phase_y = _best_phase(horizontal_profile, pitch_y)
 
     x_lines, x_scores = _generate_and_refine_lines(vertical_profile, pitch_x, phase_x)
+    x_lines = x_lines + roi_x0
     y_lines, y_scores = _generate_and_refine_lines(horizontal_profile, pitch_y, phase_y)
 
     x_lines, _ = _trim_weak_outer_lines(x_lines, x_scores)
@@ -382,6 +500,14 @@ def detect_grid(image: np.ndarray) -> GridInfo:
         # so the refined divider centers remain horizontal and vertical.
         x_lines = _center_lines_in_margins(gray, x_lines, y_lines, "x")
         y_lines = _center_lines_in_margins(gray, y_lines, x_lines, "y")
+
+    if config.RECOVER_PARTIAL_EDGE_CELLS:
+        x_lines, y_lines = _recover_outer_cells(image, x_lines, y_lines)
+
+    if config.EXPECTED_GRID_ROWS is not None and len(y_lines)-1 != config.EXPECTED_GRID_ROWS:
+        print(f'WARNING: detected {len(y_lines)-1} rows, expected {config.EXPECTED_GRID_ROWS}; check grid overlay')
+    if config.EXPECTED_GRID_COLUMNS is not None and len(x_lines)-1 != config.EXPECTED_GRID_COLUMNS:
+        print(f'WARNING: detected {len(x_lines)-1} columns, expected {config.EXPECTED_GRID_COLUMNS}; check grid overlay')
 
     if len(x_lines) < config.MIN_GRID_LINES or len(y_lines) < config.MIN_GRID_LINES:
         raise RuntimeError(
@@ -420,3 +546,25 @@ def grid_from_dimensions(shape, rows, cols):
         pitch_x_px=pitch_x, pitch_y_px=pitch_y,
         mm_per_px_x=config.CELL_PITCH_X_IN * config.MM_PER_INCH / pitch_x,
         mm_per_px_y=config.CELL_PITCH_Y_IN * config.MM_PER_INCH / pitch_y)
+
+
+def scale_grid_to_image(grid: GridInfo, preview_shape, full_shape) -> GridInfo:
+    """Convert preview grid into full-res rectified coordinates and metric pitch."""
+    ph, pw = preview_shape[:2]
+    fh, fw = full_shape[:2]
+    if min(ph, pw, fh, fw) <= 0:
+        raise ValueError('Empty image dimensions')
+    sx, sy = fw / pw, fh / ph
+    x = [round(v*sx) for v in grid.x_lines]
+    y = [round(v*sy) for v in grid.y_lines]
+    if any(b <= a for a,b in zip(x,x[1:])) or any(b <= a for a,b in zip(y,y[1:])):
+        raise RuntimeError('Grid line mapping collapsed; increase grid preview resolution.')
+    pitch_x = float(np.median(np.diff(x)))
+    pitch_y = float(np.median(np.diff(y)))
+    return GridInfo(
+        x, y, pitch_x, pitch_y,
+        config.CELL_PITCH_X_IN * config.MM_PER_INCH / pitch_x,
+        config.CELL_PITCH_Y_IN * config.MM_PER_INCH / pitch_y,
+        rotation_deg=grid.rotation_deg, correction_mode=grid.correction_mode,
+        image_scale=pw / fw,
+        mesh=scale_mesh(grid.mesh,preview_shape,full_shape) if grid.mesh is not None else None)

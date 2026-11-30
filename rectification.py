@@ -1,4 +1,4 @@
-"""Rotate mildly tilted images or rectify a four-corner perspective view."""
+"""Geometric corrections with separate small-grid and native-resolution views."""
 
 import cv2
 import numpy as np
@@ -18,12 +18,10 @@ def resize_for_analysis(image, max_dimension=2200):
 def _grid_alignment_score(gray, angle):
     h, w = gray.shape
     matrix = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
-    rotated = cv2.warpAffine(gray, matrix, (w, h),
-                             flags=cv2.INTER_LINEAR,
+    rotated = cv2.warpAffine(gray, matrix, (w, h), flags=cv2.INTER_LINEAR,
                              borderMode=cv2.BORDER_REFLECT_101)
     gx = cv2.Sobel(rotated, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(rotated, cv2.CV_32F, 0, 1, ksize=3)
-    # Use the central portion to avoid the photograph/tray's outer border.
     xa, xb = round(.20*w), round(.85*w)
     ya, yb = round(.12*h), round(.88*h)
     p_x = np.abs(gx[ya:yb, xa:xb]).mean(axis=0)
@@ -35,21 +33,18 @@ def _grid_alignment_score(gray, angle):
 
 
 def estimate_rotation(image, max_degrees=15):
-    """Find the angle yielding the strongest repeating vertical/horizontal walls."""
     h, w = image.shape[:2]
     scale = min(1., 750. / max(w, h))
     small = cv2.resize(image, (round(w * scale), round(h * scale)),
                        interpolation=cv2.INTER_AREA) if scale < 1. else image
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     gray = cv2.GaussianBlur(gray, (3, 3), 0)
-    # Coarse-to-fine optimization is more stable and faster than a single Hough
-    # line direction (which often finds the big outside frame instead).
     candidates = np.arange(-max_degrees, max_degrees + .01, 1.0)
     scores = [(_grid_alignment_score(gray, float(a)), float(a)) for a in candidates]
     best = max(scores)[1]
     fine = np.arange(max(-max_degrees, best - 1.),
                      min(max_degrees, best + 1.) + .01, .2)
-    return max(fine, key=lambda a: _grid_alignment_score(gray, float(a)))
+    return float(max(fine, key=lambda a: _grid_alignment_score(gray, float(a))))
 
 
 def _rotate_expand(image, angle):
@@ -60,15 +55,12 @@ def _rotate_expand(image, angle):
     matrix[0, 2] += (new_w - w) / 2
     matrix[1, 2] += (new_h - h) / 2
     return cv2.warpAffine(image, matrix, (new_w, new_h),
-                          borderValue=(25, 25, 25)), matrix
+                          flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT,
+                          borderValue=(0, 0, 0)), matrix
 
 
 def rectify_image(image, max_dimension=2200, rotation='auto', corners=None):
-    """Return working image, applied angle, processing scale, and correction mode.
-
-    Corners are clockwise (TL,TR,BR,BL) in ORIGINAL image coordinates and
-    should mark the four outer grid corners (not the wooden holder edges).
-    """
+    """Legacy API: return transformed view, angle, original scaling, mode."""
     working, scale = resize_for_analysis(image, max_dimension)
     if corners is not None:
         pts = np.asarray(corners, dtype=np.float32)
@@ -92,8 +84,31 @@ def rectify_image(image, max_dimension=2200, rotation='auto', corners=None):
     return result, float(angle), scale, 'auto-rotation' if rotation == 'auto' else 'manual-rotation'
 
 
+def rectify_full_and_preview(image, grid_max_dimension=2200, rotation='auto', corners=None):
+    """Correct ONCE at native resolution, then downsample ONLY for grid detection.
+
+    Both views share the exact same geometry. The preview-to-full mapping is
+    based on their actual raster dimensions (avoids round-off drift).
+    Returns: native_view, grid_view, angle, preview_scale, correction_mode.
+    """
+    if grid_max_dimension <= 0:
+        raise ValueError('grid_max_dimension must be positive')
+    if corners is not None:
+        native, angle, _, mode = rectify_image(
+            image, max(image.shape[:2]), rotation, corners)
+    else:
+        angle = estimate_rotation(image) if rotation == 'auto' else float(rotation)
+        if abs(angle) < .05:
+            native, mode = image, 'unrotated'
+        else:
+            native, _ = _rotate_expand(image, angle)
+            mode = 'auto-rotation' if rotation == 'auto' else 'manual-rotation'
+    grid_view, scale = resize_for_analysis(native, grid_max_dimension)
+    return native, grid_view, float(angle), scale, mode
+
+
 def select_corners(image):
-    """Interactively click TL,TR,BR,BL on the original picture, Enter to accept."""
+    """Interactively click TL,TR,BR,BL on original picture; Enter accepts."""
     h, w = image.shape[:2]
     scale = min(1., 1050. / max(h, w))
     shown = cv2.resize(image, (round(w*scale), round(h*scale)))
